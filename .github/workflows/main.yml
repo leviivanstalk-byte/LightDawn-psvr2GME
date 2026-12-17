@@ -1,0 +1,122 @@
+name: Godot PCVR CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: godot-pcvr-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: 4.7.2
+  GODOT_ROOT: ${{ runner.temp }}/godot-4.7.2
+
+jobs:
+  validate-and-export-linux-pcvr:
+    name: Validate and export Linux PCVR
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Restore Godot editor and Linux export-template cache
+        id: godot-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/godot-4.7.2
+            ~/.local/share/godot/export_templates/4.7.2.stable
+          key: ${{ runner.os }}-godot-${{ env.GODOT_VERSION }}-linux-x86_64-v1
+
+      - name: Install pinned Godot editor and Linux release template
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GODOT_ROOT" "$HOME/.local/share/godot/export_templates/4.7.2.stable"
+
+          if [[ ! -x "$GODOT_ROOT/godot" ]]; then
+            curl --fail --location --retry 3 \
+              "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_linux.x86_64.zip" \
+              --output "$RUNNER_TEMP/Godot_v4.7.2-stable_linux.x86_64.zip"
+            echo "cadd3204e728a35d3f13adb7fd0d7902636b79f6b95c40c265eb73b6c35329e4  $RUNNER_TEMP/Godot_v4.7.2-stable_linux.x86_64.zip" | sha256sum --check
+            unzip -q "$RUNNER_TEMP/Godot_v4.7.2-stable_linux.x86_64.zip" -d "$GODOT_ROOT"
+            mv "$GODOT_ROOT/Godot_v4.7.2-stable_linux.x86_64" "$GODOT_ROOT/godot"
+            chmod +x "$GODOT_ROOT/godot"
+          fi
+
+          TEMPLATE_DIR="$HOME/.local/share/godot/export_templates/4.7.2.stable"
+          RELEASE_TEMPLATE="$TEMPLATE_DIR/linux_release.x86_64"
+          DEBUG_TEMPLATE="$TEMPLATE_DIR/linux_debug.x86_64"
+          if [[ ! -s "$RELEASE_TEMPLATE" || ! -s "$DEBUG_TEMPLATE" ]]; then
+            curl --fail --location --retry 3 \
+              "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/Godot_v4.7.2-stable_export_templates.tpz" \
+              --output "$RUNNER_TEMP/Godot_v4.7.2-stable_export_templates.tpz"
+            echo "f298490b8d44d934be425a5a65a51bf15f422428b229a06a6e11d9ffea248011d  $RUNNER_TEMP/Godot_v4.7.2-stable_export_templates.tpz" | sha256sum --check
+            unzip -p "$RUNNER_TEMP/Godot_v4.7.2-stable_export_templates.tpz" templates/linux_release.x86_64 > "$RELEASE_TEMPLATE"
+            unzip -p "$RUNNER_TEMP/Godot_v4.7.2-stable_export_templates.tpz" templates/linux_debug.x86_64 > "$DEBUG_TEMPLATE"
+            test -s "$RELEASE_TEMPLATE"
+            test -s "$DEBUG_TEMPLATE"
+            rm -f "$RUNNER_TEMP/Godot_v4.7.2-stable_export_templates.tpz"
+          fi
+
+          echo "$GODOT_ROOT" >> "$GITHUB_PATH"
+          "$GODOT_ROOT/godot" --version
+
+      - name: Import the active Godot project
+        shell: bash
+        run: godot --headless --path . --editor --quit
+
+      - name: Parse XR script and verify no-headset shutdown (no desktop fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHECK_ROOT="$(mktemp -d)"
+          trap 'rm -rf "$CHECK_ROOT"' EXIT
+          mkdir -p "$CHECK_ROOT/scenes" "$CHECK_ROOT/scripts"
+          cp scripts/vr_main.gd "$CHECK_ROOT/scripts/"
+          cp scenes/main.tscn "$CHECK_ROOT/scenes/"
+          cp openxr_action_map.tres "$CHECK_ROOT/"
+          cat > "$CHECK_ROOT/project.godot" <<'EOF'
+          config_version=5
+          [application]
+          config/name="Nightglass XR CI Parse Check"
+          run/main_scene="res://scenes/main.tscn"
+          config/features=PackedStringArray("4.7", "Mobile")
+          [rendering]
+          renderer/rendering_method="mobile"
+          EOF
+
+          godot --headless --path "$CHECK_ROOT" --check-only --script res://scripts/vr_main.gd
+
+          set +e
+          godot --headless --path "$CHECK_ROOT" > "$RUNNER_TEMP/nightglass-no-xr.log" 2>&1
+          status=$?
+          set -e
+          cat "$RUNNER_TEMP/nightglass-no-xr.log"
+          if [[ "$status" -ne 2 ]] || ! grep -Fq "requires an active OpenXR runtime" "$RUNNER_TEMP/nightglass-no-xr.log"; then
+            echo "Expected the VR-only main scene to reject startup without OpenXR; exit=$status" >&2
+            exit 1
+          fi
+
+      - name: Export Linux PCVR executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/linux
+          godot --headless --path . --export-release "Linux PCVR" dist/linux/NightglassVR.x86_64
+          test -s dist/linux/NightglassVR.x86_64
+
+      - name: Upload Linux PCVR build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nightglass-Linux-PCVR
+          path: dist/linux/NightglassVR.x86_64
+          if-no-files-found: error
+          retention-days: 14
